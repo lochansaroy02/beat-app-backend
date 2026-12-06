@@ -23,6 +23,7 @@ const allowedOrigins = [
     "http://localhost:3000",
     "http://dutytrack.in",
     "https://dutytrack.in",
+    "https://www.dutytrack.in",
     "http://localhost:8081"
 ];
 

@@ -177,14 +177,21 @@ export const getQR = async (req: Request, res: Response) => {
 
 
 export const getAllQR = async (req: Request, res: Response) => {
-    const { userId } = req.params
     try {
-        const qrData = await prisma.qR.findMany({
-            distinct: ['lattitude', 'longitude'],
-            orderBy: {
-                createdAt: 'desc'
-            }
-        })
+        // One row per duty point (location). The EARLIEST row at a location is the duty point
+        // the admin created; later rows there are scan records copied from it. DISTINCT ON runs
+        // in Postgres, so we no longer load all ~120k scan rows into memory (was ~20s).
+        const qrData = await prisma.$queryRaw<{
+            id: string; lattitude: string; longitude: string; policeStation: string;
+            catagory: string | null; dutyPoint: string | null; createdAt: Date;
+        }[]>`
+            SELECT DISTINCT ON ("lattitude", "longitude")
+                "id", "lattitude", "longitude", "policeStation", "catagory", "dutyPoint", "createdAt"
+            FROM "QR"
+            ORDER BY "lattitude", "longitude", "createdAt" ASC
+        `;
+        qrData.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
         res.status(200).json({
             success: true,
             message: "qr data sent",
@@ -193,7 +200,8 @@ export const getAllQR = async (req: Request, res: Response) => {
         })
 
     } catch (error) {
-        res.status(500).json({ message: 'Internal Server Error', error: error })
+        console.error("getAllQR error:", error);
+        res.status(500).json({ message: 'Internal Server Error' })
     }
 }
 
