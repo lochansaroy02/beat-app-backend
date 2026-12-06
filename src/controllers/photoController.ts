@@ -94,9 +94,16 @@ interface SubmitRequestBody {
 
 
 
+// Keep in sync with SCAN_COOLDOWN_MS in the mobile app (store/qrStore.ts).
+const SCAN_COOLDOWN_MS = 15 * 60 * 1000;
+
 export const submitQR = async (req: Request, res: Response) => {
     try {
         const { qrId, userId, scannedOn, photo } = req.body;
+
+        if (!qrId || !userId) {
+            return res.status(400).json({ success: false, message: "qrId and userId are required" });
+        }
 
         // 1. Fetch the 'Template' details of the QR being scanned
         const templateQR = await prisma.qR.findUnique({
@@ -107,15 +114,37 @@ export const submitQR = async (req: Request, res: Response) => {
             return res.status(404).json({ message: "QR Code not found" });
         }
 
+        // Block repeat submissions for the same duty point within the cooldown window.
+        // Scan entries copy the template's coordinates, so match on those + user.
+        const recentScan = await prisma.qR.findFirst({
+            where: {
+                userId,
+                lattitude: templateQR.lattitude,
+                longitude: templateQR.longitude,
+                policeStation: templateQR.policeStation,
+                createdAt: { gte: new Date(Date.now() - SCAN_COOLDOWN_MS) },
+            },
+            orderBy: { createdAt: "desc" },
+        });
+        if (recentScan) {
+            const waitMin = Math.ceil((recentScan.createdAt.getTime() + SCAN_COOLDOWN_MS - Date.now()) / 60000);
+            return res.status(429).json({
+                success: false,
+                message: `You already scanned this duty point. Try again in ${waitMin} min.`,
+            });
+        }
+
         const result = await prisma.$transaction(async (tx) => {
 
-            // 2. Create a new Photo record
-            const newPhoto = await tx.photo.create({
-                data: {
-                    url: photo.url,
-                    clickedOn: photo.clickedOn,
-                }
-            });
+            // 2. Create a Photo record only if a photo was sent ("Skip & Submit" sends null)
+            const newPhoto = photo?.url
+                ? await tx.photo.create({
+                    data: {
+                        url: photo.url,
+                        clickedOn: photo.clickedOn ?? null,
+                    }
+                })
+                : null;
 
             // 3. Create a NEW QR record (representing this specific scan instance)
             // This ensures the scan array in the User model grows
@@ -132,7 +161,7 @@ export const submitQR = async (req: Request, res: Response) => {
                     scannedOn: scannedOn,
                     scannedBy: userId,
                     userId: userId,    // This links it to the User's qrCode array
-                    photoId: newPhoto.id
+                    photoId: newPhoto?.id ?? null
                 }
             });
 

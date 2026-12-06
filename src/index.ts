@@ -1,16 +1,20 @@
 import cors, { CorsOptions } from "cors";
 import express, { Request, Response } from "express";
 import ImageKit from "imagekit";
+import { MEDIA_ROOT, MEDIA_ROUTE } from "./configs/media.js";
 // Routes
 import adminRoutes from "./routes/adminRoutes.js";
 import authRoutes from "./routes/authRoutes.js";
 import imagekitRoutes from "./routes/imagekitRoutes.js";
+import mediaRoutes from "./routes/mediaRoutes.js";
 import photosRoutes from "./routes/photosRoutes.js";
 import qrRoutes from "./routes/qrRoutes.js";
 import subAdminRoutes from "./routes/subAdminRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
 
 const app = express();
+// Behind nginx on the VPS: trust X-Forwarded-* so req.protocol / host are correct.
+app.set("trust proxy", 1);
 app.use(express.json());
 
 // ✅ Allowed Origins
@@ -50,6 +54,20 @@ app.use("/subAdmin", subAdminRoutes);
 app.use("/user", userRoutes);
 app.use("/imagekit", imagekitRoutes);
 
+// --- Media server (photos stored on this VPS) ---
+app.use(
+    MEDIA_ROUTE,
+    express.static(MEDIA_ROOT, {
+        index: false,          // no directory listings
+        dotfiles: "deny",
+        fallthrough: false,    // missing file -> 404 instead of hitting other routes
+        maxAge: "30d",         // file names are random UUIDs and never change
+        immutable: true,
+        setHeaders: (res) => res.setHeader("X-Content-Type-Options", "nosniff"),
+    })
+);
+app.use("/media", mediaRoutes);
+
 
 // imagekit 
 
@@ -74,8 +92,9 @@ app.get("/", (req: Request, res: Response) => {
 // Local dev only
 if (process.env.NODE_ENV !== "production" || !process.env.VERCEL) {
     const port = process.env.PORT || 8080;
-    app.listen(8080, "0.0.0.0", () => {
-        console.log("Server running on 8080");
+    app.listen(Number(port), "0.0.0.0", () => {
+        console.log(`Server running on ${port}`);
+        console.log(`Media stored in ${MEDIA_ROOT}`);
     });
 }
 
