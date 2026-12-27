@@ -207,3 +207,31 @@ export const changePassword = async (req: Request, res: Response) => {
     }
 };
 
+
+/**
+ * POST /auth/refresh  (Authorization: Bearer <still-valid token>)
+ * Issues a fresh 7-day token so officers who use the app regularly never get logged out mid-shift.
+ * The user is re-read from the DB, so deleted officers can't keep refreshing.
+ */
+export const refreshToken = async (req: Request, res: Response) => {
+    try {
+        const current = (req as any).user;
+        const user = current?.id ? await prisma.user.findUnique({ where: { id: String(current.id) } }) : null;
+        if (!user) {
+            return res.status(401).json({ success: false, message: "Account not found. Please log in again." });
+        }
+        const tokenPayload = {
+            id: user.id,
+            pnoNo: user.pnoNo,
+            name: user.name,
+            role: user.role,
+            co: user.co,
+            policeStation: user.policeStation
+        };
+        const token = jwt.sign(tokenPayload, process.env.JWT_SECRET as string, { expiresIn: "7d" });
+        return res.status(200).json({ success: true, token, tokenPayload });
+    } catch (error) {
+        console.error("Refresh token error:", error);
+        return res.status(500).json({ success: false, message: "Internal Server Error" });
+    }
+}

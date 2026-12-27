@@ -48,6 +48,14 @@ const hasImageSignature = (filePath: string): boolean => {
     }
 };
 
+// Without PUBLIC_BASE_URL, build the URL from the request. nginx often doesn't forward
+// X-Forwarded-Proto, which made every URL "http://". Real domains always get https.
+const derivedBaseUrl = (req: Request): string => {
+    const host = req.get("x-forwarded-host") || req.get("host") || "";
+    const isLocal = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(host);
+    return `${isLocal ? req.protocol : "https"}://${host}`;
+};
+
 export const uploadMedia = (req: Request, res: Response): void => {
     uploadSingle(req, res, (err: any) => {
         if (err) {
@@ -70,7 +78,7 @@ export const uploadMedia = (req: Request, res: Response): void => {
             }
 
             const relative = path.relative(MEDIA_ROOT, file.path).split(path.sep).join("/");
-            const base = PUBLIC_BASE_URL || `${req.protocol}://${req.get("host")}`;
+            const base = PUBLIC_BASE_URL || derivedBaseUrl(req);
 
             res.status(201).json({
                 success: true,
