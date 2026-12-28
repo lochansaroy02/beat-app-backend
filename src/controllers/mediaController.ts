@@ -5,7 +5,7 @@ import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Request, Response } from "express";
 import multer from "multer";
-import { IMAGE_MAGICK_BIN, MAX_UPLOAD_BYTES, MEDIA_ROOT, MEDIA_ROUTE, PUBLIC_BASE_URL } from "../configs/media.js";
+import { IMAGE_MAGICK_BIN, MAX_UPLOAD_BYTES, MEDIA_BASE_URL, MEDIA_ROOT, MEDIA_ROUTE } from "../configs/media.js";
 
 mkdirSync(MEDIA_ROOT, { recursive: true });
 
@@ -89,7 +89,7 @@ const storePhoto = async (photo: Buffer): Promise<string> => {
     return `${dateFolder}/${filename}`;
 };
 
-// Production uses PUBLIC_BASE_URL. Derive the URL for local or existing deployments.
+// Derive a URL for local deployments that leave MEDIA_BASE_URL unset.
 const derivedBaseUrl = (req: Request): string => {
     const host = req.get("x-forwarded-host") || req.get("host") || "";
     const isLocal = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(host);
@@ -130,7 +130,7 @@ export const uploadMedia = (req: Request, res: Response): void => {
             const photo = await compressPhoto(file.buffer, format);
             if (res.destroyed) return;
             const relative = await storePhoto(photo);
-            const base = PUBLIC_BASE_URL || derivedBaseUrl(req);
+            const base = MEDIA_BASE_URL || derivedBaseUrl(req);
 
             res.status(201).json({
                 success: true,

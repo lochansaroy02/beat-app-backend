@@ -1,3 +1,4 @@
+import "dotenv/config";
 import cors, { CorsOptions } from "cors";
 import express, { Request, Response } from "express";
 import ImageKit from "imagekit";
@@ -90,7 +91,7 @@ app.get("/", (req: Request, res: Response) => {
     res.json({ message: "hello from Vercel Serverless Function!" });
 });
 
-// Local dev only
+// The VPS runs the listener via PM2. Vercel uses the exported Express app.
 if (process.env.NODE_ENV !== "production" || !process.env.VERCEL) {
     const port = process.env.PORT || 8080;
     const host = process.env.LISTEN_HOST || "0.0.0.0";

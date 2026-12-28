@@ -1,9 +1,7 @@
 // imagekitController.ts
-import dotenv from "dotenv";
 import { Request, Response } from "express";
 import ImageKit from "imagekit";
 
-dotenv.config();
 
 const publicKey = process.env.IMAGEKIT_PUBLIC_KEY || "";
 const privateKey = process.env.IMAGEKIT_PRIVATE_KEY || "";

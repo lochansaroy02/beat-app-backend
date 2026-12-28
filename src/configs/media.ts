@@ -7,10 +7,10 @@ export const MEDIA_ROOT = path.resolve(process.env.MEDIA_ROOT || path.join(proce
 export const MEDIA_ROUTE = "/media/files";
 
 /**
- * Public base URL of this server, used to build absolute photo URLs that the website and
- * app can load. If unset, it is derived from the incoming request (needs correct proxy headers).
+ * Public origin used in photo URLs, which can differ from the main API origin.
+ * PUBLIC_BASE_URL supports earlier deployments.
  */
-export const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+export const MEDIA_BASE_URL = (process.env.MEDIA_BASE_URL || process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
 
 export const MAX_UPLOAD_BYTES = Number(process.env.MEDIA_MAX_BYTES) || 10 * 1024 * 1024; // 10 MB
 
