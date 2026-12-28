@@ -1,55 +1,95 @@
-import crypto from "crypto";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { Request, Response } from "express";
-import fs from "fs";
 import multer from "multer";
-import path from "path";
-import { ALLOWED_MIME_TYPES, MAX_UPLOAD_BYTES, MEDIA_ROOT, MEDIA_ROUTE, PUBLIC_BASE_URL } from "../configs/media.js";
+import { IMAGE_MAGICK_BIN, MAX_UPLOAD_BYTES, MEDIA_ROOT, MEDIA_ROUTE, PUBLIC_BASE_URL } from "../configs/media.js";
 
-fs.mkdirSync(MEDIA_ROOT, { recursive: true });
+mkdirSync(MEDIA_ROOT, { recursive: true });
 
-// Files are stored as <MEDIA_ROOT>/YYYY/MM/DD/<random-uuid>.<ext>
-const storage = multer.diskStorage({
-    destination: (_req, _file, cb) => {
-        const now = new Date();
-        const dir = path.join(
-            MEDIA_ROOT,
-            String(now.getFullYear()),
-            String(now.getMonth() + 1).padStart(2, "0"),
-            String(now.getDate()).padStart(2, "0")
-        );
-        fs.mkdir(dir, { recursive: true }, (err) => cb(err, dir));
-    },
-    filename: (_req, file, cb) => {
-        cb(null, `${crypto.randomUUID()}${ALLOWED_MIME_TYPES[file.mimetype]}`);
-    },
-});
-
-export const uploadSingle = multer({
-    storage,
-    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
-    fileFilter: (_req, file, cb) => {
-        if (ALLOWED_MIME_TYPES[file.mimetype]) cb(null, true);
-        else cb(new Error("Only JPEG, PNG or WebP images are allowed"));
-    },
+const uploadSingle = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 0, parts: 2 },
 }).single("file");
 
-// The client-supplied mimetype can't be trusted, so check the file's actual first bytes.
-const hasImageSignature = (filePath: string): boolean => {
-    const fd = fs.openSync(filePath, "r");
-    try {
-        const buf = Buffer.alloc(12);
-        fs.readSync(fd, buf, 0, 12, 0);
-        const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-        const isPng = buf.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-        const isWebp = buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP";
-        return isJpeg || isPng || isWebp;
-    } finally {
-        fs.closeSync(fd);
-    }
+const MAX_ACTIVE_UPLOADS = 3;
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+let activeUploads = 0;
+
+const imageFormat = (data: Buffer): string | undefined => {
+    if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "jpeg";
+    if (data.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return "png";
+    if (data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") return "webp";
 };
 
-// Without PUBLIC_BASE_URL, build the URL from the request. nginx often doesn't forward
-// X-Forwarded-Proto, which made every URL "http://". Real domains always get https.
+class InvalidImageError extends Error {}
+
+const compressPhoto = (data: Buffer, format: string): Promise<Buffer> =>
+    new Promise((resolve, reject) => {
+        // Use a fixed decoder and frame, with no filenames or options from the request.
+        // Disable disk-backed pixel caches so decoding cannot fill the VPS disk.
+        const args = [
+            "-limit", "thread", "1",
+            "-limit", "memory", "192MiB",
+            "-limit", "map", "0",
+            "-limit", "disk", "0",
+            "-limit", "width", "12000",
+            "-limit", "height", "12000",
+            "-regard-warnings",
+            `${format}:-[0]`,
+            "-auto-orient",
+            "-resize", "1280x1280>",
+            "-colorspace", "sRGB",
+            "-background", "white", "-alpha", "remove", "-alpha", "off",
+            "-strip",
+            "-quality", "75",
+            "jpeg:-",
+        ];
+        const child = execFile(
+            IMAGE_MAGICK_BIN,
+            args,
+            { encoding: "buffer", maxBuffer: MAX_OUTPUT_BYTES, timeout: 20_000, killSignal: "SIGKILL" },
+            (error, output) => {
+                if (error) {
+                    reject(error.code === 1 ? new InvalidImageError() : error);
+                } else if (imageFormat(output) !== "jpeg") {
+                    reject(new Error("ImageMagick did not return a JPEG"));
+                } else {
+                    resolve(output);
+                }
+            },
+        );
+        // A failed decoder can close stdin before the upload buffer is fully written.
+        // execFile reports the decoder's failure separately.
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(data);
+    });
+
+const storePhoto = async (photo: Buffer): Promise<string> => {
+    const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, "/");
+    const dir = path.join(MEDIA_ROOT, dateFolder);
+    const id = randomUUID();
+    const temporary = path.join(dir, `.${id}.tmp`);
+    const filename = `${id}.jpg`;
+
+    await mkdir(dir, { recursive: true });
+    try {
+        await writeFile(temporary, photo, { flag: "wx", mode: 0o640 });
+        await rename(temporary, path.join(dir, filename));
+    } catch (error) {
+        await rm(temporary, { force: true }).catch((cleanupError) => {
+            console.error("Could not remove a temporary photo:", cleanupError);
+        });
+        throw error;
+    }
+
+    return `${dateFolder}/${filename}`;
+};
+
+// Production uses PUBLIC_BASE_URL. Derive the URL for local or existing deployments.
 const derivedBaseUrl = (req: Request): string => {
     const host = req.get("x-forwarded-host") || req.get("host") || "";
     const isLocal = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/.test(host);
@@ -57,39 +97,56 @@ const derivedBaseUrl = (req: Request): string => {
 };
 
 export const uploadMedia = (req: Request, res: Response): void => {
-    uploadSingle(req, res, (err: any) => {
-        if (err) {
-            const tooLarge = err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE";
-            res.status(tooLarge ? 413 : 400).json({
-                success: false,
-                message: tooLarge ? `File too large (max ${Math.round(MAX_UPLOAD_BYTES / 1048576)} MB)` : err.message,
-            }); return;
-        }
+    if (activeUploads >= MAX_ACTIVE_UPLOADS) {
+        res.setHeader("Retry-After", "2");
+        res.status(503).json({ success: false, message: "Media server is busy. Please try again." });
+        return;
+    }
 
-        const file = req.file;
-        if (!file) {
-            res.status(400).json({ success: false, message: "No file uploaded (field name must be 'file')" }); return;
-        }
-
+    activeUploads++;
+    uploadSingle(req, res, async (error?: unknown) => {
         try {
-            if (!hasImageSignature(file.path)) {
-                fs.unlink(file.path, () => {});
-                res.status(400).json({ success: false, message: "File is not a valid image" }); return;
+            if (error) {
+                const tooLarge = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE";
+                res.status(tooLarge ? 413 : 400).json({
+                    success: false,
+                    message: tooLarge ? `File too large (max ${MAX_UPLOAD_BYTES} bytes)` : "Invalid photo upload",
+                });
+                return;
             }
 
-            const relative = path.relative(MEDIA_ROOT, file.path).split(path.sep).join("/");
+            const file = req.file;
+            if (!file) {
+                res.status(400).json({ success: false, message: "No file uploaded (field name must be 'file')" });
+                return;
+            }
+
+            const format = imageFormat(file.buffer);
+            if (!format) {
+                res.status(415).json({ success: false, message: "Only JPEG, PNG or WebP images are allowed" });
+                return;
+            }
+
+            const photo = await compressPhoto(file.buffer, format);
+            if (res.destroyed) return;
+            const relative = await storePhoto(photo);
             const base = PUBLIC_BASE_URL || derivedBaseUrl(req);
 
             res.status(201).json({
                 success: true,
                 url: `${base}${MEDIA_ROUTE}/${relative}`,
                 path: relative,
-                size: file.size,
-            }); return;
-        } catch (e: any) {
-            console.error("Media upload error:", e);
-            fs.unlink(file.path, () => {});
-            res.status(500).json({ success: false, message: "Failed to store file" }); return;
+                size: photo.length,
+            });
+        } catch (error) {
+            if (error instanceof InvalidImageError) {
+                res.status(422).json({ success: false, message: "Could not decode the photo or it exceeds image processing limits" });
+                return;
+            }
+            console.error("Media upload error:", error);
+            res.status(500).json({ success: false, message: "Failed to process or store the photo" });
+        } finally {
+            activeUploads--;
         }
     });
 };

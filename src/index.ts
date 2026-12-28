@@ -93,7 +93,8 @@ app.get("/", (req: Request, res: Response) => {
 // Local dev only
 if (process.env.NODE_ENV !== "production" || !process.env.VERCEL) {
     const port = process.env.PORT || 8080;
-    app.listen(Number(port), "0.0.0.0", () => {
+    const host = process.env.LISTEN_HOST || "0.0.0.0";
+    app.listen(Number(port), host, () => {
         console.log(`Server running on ${port}`);
         console.log(`Media stored in ${MEDIA_ROOT}`);
     });
