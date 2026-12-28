@@ -14,5 +14,9 @@ export const MEDIA_BASE_URL = (process.env.MEDIA_BASE_URL || process.env.PUBLIC_
 
 export const MAX_UPLOAD_BYTES = Number(process.env.MEDIA_MAX_BYTES) || 10 * 1024 * 1024; // 10 MB
 
-// Ubuntu/Debian package installs "convert" on ImageMagick 6. Use "magick" for version 7.
-export const IMAGE_MAGICK_BIN = process.env.MEDIA_IMAGE_MAGICK_BIN || "convert";
+// Custom executable first, then the standard ImageMagick 7 and 6 commands.
+export const IMAGE_MAGICK_BINS = [...new Set([
+    process.env.MEDIA_IMAGE_MAGICK_BIN?.trim(),
+    "magick",
+    "convert",
+].filter((bin): bin is string => Boolean(bin)))];

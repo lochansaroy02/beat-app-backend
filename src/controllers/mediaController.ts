@@ -1,13 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Request, Response } from "express";
 import multer from "multer";
-import { IMAGE_MAGICK_BIN, MAX_UPLOAD_BYTES, MEDIA_BASE_URL, MEDIA_ROOT, MEDIA_ROUTE } from "../configs/media.js";
-
-mkdirSync(MEDIA_ROOT, { recursive: true });
+import { IMAGE_MAGICK_BINS, MAX_UPLOAD_BYTES, MEDIA_BASE_URL, MEDIA_ROOT, MEDIA_ROUTE } from "../configs/media.js";
 
 const uploadSingle = multer({
     storage: multer.memoryStorage(),
@@ -25,9 +22,24 @@ const imageFormat = (data: Buffer): string | undefined => {
     if (data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") return "webp";
 };
 
-class InvalidImageError extends Error {}
+class ImageMagickError extends Error {
+    constructor(
+        readonly command: string,
+        readonly code: number | string | null | undefined,
+        readonly signal: NodeJS.Signals | null | undefined,
+        readonly details: string,
+    ) {
+        super("ImageMagick could not convert the photo");
+    }
+}
 
-const compressPhoto = (data: Buffer, format: string): Promise<Buffer> =>
+class EncoderUnavailableError extends Error {
+    constructor(readonly attempts: ImageMagickError[]) {
+        super("No ImageMagick executable could be started");
+    }
+}
+
+const runImageMagick = (command: string, data: Buffer, format: string): Promise<Buffer> =>
     new Promise((resolve, reject) => {
         // Use a fixed decoder and frame, with no filenames or options from the request.
         // Disable disk-backed pixel caches so decoding cannot fill the VPS disk.
@@ -49,14 +61,15 @@ const compressPhoto = (data: Buffer, format: string): Promise<Buffer> =>
             "jpeg:-",
         ];
         const child = execFile(
-            IMAGE_MAGICK_BIN,
+            command,
             args,
             { encoding: "buffer", maxBuffer: MAX_OUTPUT_BYTES, timeout: 20_000, killSignal: "SIGKILL" },
-            (error, output) => {
+            (error, output, stderr) => {
                 if (error) {
-                    reject(error.code === 1 ? new InvalidImageError() : error);
+                    const details = stderr.toString("utf8", 0, 2000).replace(/[\x00-\x1f\x7f]/g, " ").trim();
+                    reject(new ImageMagickError(command, error.code, error.signal, details));
                 } else if (imageFormat(output) !== "jpeg") {
-                    reject(new Error("ImageMagick did not return a JPEG"));
+                    reject(new ImageMagickError(command, "INVALID_OUTPUT", null, "Expected a JPEG on stdout"));
                 } else {
                     resolve(output);
                 }
@@ -67,6 +80,34 @@ const compressPhoto = (data: Buffer, format: string): Promise<Buffer> =>
         child.stdin?.on("error", () => {});
         child.stdin?.end(data);
     });
+
+const unavailableExecutable = (error: unknown): error is ImageMagickError =>
+    error instanceof ImageMagickError && ["ENOENT", "EACCES", "EPERM"].some((code) => code === error.code);
+
+const compressPhoto = async (data: Buffer, format: string): Promise<Buffer> => {
+    const attempts: ImageMagickError[] = [];
+    for (const command of IMAGE_MAGICK_BINS) {
+        try {
+            const photo = await runImageMagick(command, data, format);
+            if (attempts.length) {
+                console.warn("Media encoder fallback", { command, skipped: attempts.map(({ command, code }) => ({ command, code })) });
+            }
+            return photo;
+        } catch (error) {
+            if (!unavailableExecutable(error)) throw error;
+            attempts.push(error);
+        }
+    }
+    throw new EncoderUnavailableError(attempts);
+};
+
+const sendMediaFailure = (res: Response, status: number, code: string, message: string, error: unknown): void => {
+    const requestId = randomUUID();
+    console.error("Media upload failed", { code, requestId, error });
+    if (!res.destroyed) {
+        res.status(status).json({ success: false, code, requestId, message: `${message} (Ref: ${requestId})` });
+    }
+};
 
 const storePhoto = async (photo: Buffer): Promise<string> => {
     const dateFolder = new Date().toISOString().slice(0, 10).replace(/-/g, "/");
@@ -105,7 +146,9 @@ export const uploadMedia = (req: Request, res: Response): void => {
 
     activeUploads++;
     uploadSingle(req, res, async (error?: unknown) => {
+        let stage: "upload" | "compression" | "storage" = "upload";
         try {
+            if (res.destroyed) return;
             if (error) {
                 const tooLarge = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE";
                 res.status(tooLarge ? 413 : 400).json({
@@ -127,8 +170,10 @@ export const uploadMedia = (req: Request, res: Response): void => {
                 return;
             }
 
+            stage = "compression";
             const photo = await compressPhoto(file.buffer, format);
             if (res.destroyed) return;
+            stage = "storage";
             const relative = await storePhoto(photo);
             const base = MEDIA_BASE_URL || derivedBaseUrl(req);
 
@@ -139,12 +184,17 @@ export const uploadMedia = (req: Request, res: Response): void => {
                 size: photo.length,
             });
         } catch (error) {
-            if (error instanceof InvalidImageError) {
-                res.status(422).json({ success: false, message: "Could not decode the photo or it exceeds image processing limits" });
-                return;
+            if (stage === "storage") {
+                sendMediaFailure(res, 500, "MEDIA_STORAGE_ERROR", "The media server could not save the photo.", error);
+            } else if (error instanceof EncoderUnavailableError || (
+                error instanceof ImageMagickError && /security policy|no (decode|encode) delegate|unrecognized option/i.test(error.details)
+            )) {
+                sendMediaFailure(res, 503, "MEDIA_ENCODER_UNAVAILABLE", "Photo compression is unavailable on the media server.", error);
+            } else if (error instanceof ImageMagickError && error.code === 1) {
+                sendMediaFailure(res, 422, "MEDIA_INVALID_IMAGE", "The media server could not read this photo. Retake it and try again.", error);
+            } else {
+                sendMediaFailure(res, 500, "MEDIA_PROCESSING_ERROR", "The media server could not process the photo.", error);
             }
-            console.error("Media upload error:", error);
-            res.status(500).json({ success: false, message: "Failed to process or store the photo" });
         } finally {
             activeUploads--;
         }
